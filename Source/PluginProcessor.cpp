@@ -610,7 +610,7 @@ void Synth1Voice::controllerMoved(int controllerNumber,
 float Synth1Voice::getOsc1Sample(float phase, float dt, int shape, float pw, bool antiAlias) {
   switch (shape) {
   case 0:
-    return std::sin(phase * juce::MathConstants<float>::twoPi);
+    return fastSin(phase * juce::MathConstants<float>::twoPi);
   case 1: {
     // Sawtooth with Phase Distortion (Synth1 Color parameter)
     // In Synth1, a Color of 64 (pw=0.5) is a standard sawtooth.
@@ -702,7 +702,7 @@ float Synth1Voice::getOsc2Sample(float phase, float dt, int shape, float pw, boo
 float Synth1Voice::getSubOscSample(float phase, int shape) {
   switch (shape) {
   case 0:
-    return std::sin(phase * juce::MathConstants<float>::twoPi);
+    return fastSin(phase * juce::MathConstants<float>::twoPi);
   case 1:
     return 2.0f * std::abs(2.0f * phase - 1.0f) - 1.0f;
   case 2:
@@ -730,9 +730,9 @@ float Synth1Voice::getLfoSample(float phase, int shape, float rCurr, float rNext
     return rCurr + (rNext - rCurr) * s;
   }
   case 5:
-    return std::sin(phase * juce::MathConstants<float>::twoPi);
+    return fastSin(phase * juce::MathConstants<float>::twoPi);
   default:
-    return std::sin(phase * juce::MathConstants<float>::twoPi);
+    return fastSin(phase * juce::MathConstants<float>::twoPi);
   }
 }
 
@@ -941,6 +941,50 @@ void Synth1Voice::renderNextBlock(juce::AudioBuffer<float> &outputBuffer,
   float runLfo1Phase = lfo1Phase;
   float runLfo2Phase = lfo2Phase;
 
+  // ---- Hoisted per-block constants (removed from the per-sample loop) ----
+  // Mod-envelope attack/decay seconds (constant per note).
+  float modAttTime = 1.0f, modDecTime = 1.0f;
+  if (modEnvOn) {
+    float rawAtt =
+        (oscModEnvAttack != nullptr) ? oscModEnvAttack->load() : 0.0f;
+    float rawDec =
+        (oscModEnvDecay != nullptr) ? oscModEnvDecay->load() : 0.0f;
+    modAttTime =
+        0.001f *
+        std::pow(12000.0f, juce::jlimit(0.0f, 127.0f, rawAtt) / 127.0f);
+    modDecTime =
+        0.001f *
+        std::pow(12000.0f, juce::jlimit(0.0f, 127.0f, rawDec) / 127.0f);
+  }
+
+  // Pitch-bend + master-fine scaling (constant unless pitch is LFO-modulated,
+  // which is then applied per-sample on top).
+  float pitchRatioBase =
+      std::pow(2.0f,
+               (pitchWheelBend + (masterFineCents / 100.0f)) / 12.0f);
+  float fixedBaseFreqBase = 261.6255f * pitchRatioBase;
+
+  // Amp gain taper + velocity + arpeggiator balance (constant per block).
+  float rawAmpGain = (ampGain != nullptr) ? ampGain->load() : 107.0f;
+  float gainVal = 0.0f;
+  if (rawAmpGain > 0.001f) {
+    float normGain = rawAmpGain / 127.0f;
+    gainVal = std::pow(normGain, 1.35f) * 1.85f;
+  }
+  bool isArpActive = (arpOn != nullptr && arpOn->load() > 0.5f);
+  float arpGainBoost = isArpActive ? 1.35f : 1.0f;
+  float baseGain = level * gainVal * 0.45f * arpGainBoost;
+
+  // Key-tracking "virtual note" is constant when no glide is applied.
+  bool virtualNoteStatic = (glideCoeff >= 1.0f);
+  int virtualNoteStaticValue = 0;
+  if (virtualNoteStatic) {
+    float semi = 12.0f *
+                     std::log2(std::max(10.0f, currentGlideFreq) / 130.81278f) +
+                 pitchWheelBend;
+    virtualNoteStaticValue = 48 + (int)std::round(semi);
+  }
+
   for (int i = startSample; i < startSample + numSamples; ++i) {
     currentGlideFreq += (targetNoteFreq - currentGlideFreq) * glideCoeff;
 
@@ -1077,30 +1121,17 @@ void Synth1Voice::renderNextBlock(juce::AudioBuffer<float> &outputBuffer,
       applyMidiCtrl(a2, midiCtrl2Value * sens2);
     }
 
-    float baseFreq = currentGlideFreq *
-                     std::pow(2.0f, (pitchWheelBend + lfoPitchMod12 +
-                                     (masterFineCents / 100.0f)) /
-                                        12.0f);
+    float baseFreq = currentGlideFreq * pitchRatioBase;
+    if (lfoPitchMod12 != 0.0f)
+      baseFreq *= std::pow(2.0f, lfoPitchMod12 / 12.0f);
 
     float modEnvOut = 0.0f;
     if (modEnvOn) {
-      float rawAtt =
-          (oscModEnvAttack != nullptr) ? oscModEnvAttack->load() : 0.0f;
-      float rawDec =
-          (oscModEnvDecay != nullptr) ? oscModEnvDecay->load() : 0.0f;
-
-      float attTime =
-          0.001f *
-          std::pow(12000.0f, juce::jlimit(0.0f, 127.0f, rawAtt) / 127.0f);
-      float decTime =
-          0.001f *
-          std::pow(12000.0f, juce::jlimit(0.0f, 127.0f, rawDec) / 127.0f);
-
-      if (modEnvPhase < attTime) {
-        modEnvOut = modEnvPhase / attTime;
+      if (modEnvPhase < modAttTime) {
+        modEnvOut = modEnvPhase / modAttTime;
       } else {
-        float tDecay = modEnvPhase - attTime;
-        modEnvOut = std::exp(-4.605f * tDecay / decTime);
+        float tDecay = modEnvPhase - modAttTime;
+        modEnvOut = std::exp(-4.605f * tDecay / modDecTime);
       }
       modEnvPhase += 1.0f / sampleRate;
     }
@@ -1123,10 +1154,9 @@ void Synth1Voice::renderNextBlock(juce::AudioBuffer<float> &outputBuffer,
     float effectiveFm = std::max(0.0f, fmAmount + fmMod + lfoFmMod);
 
     float freq1 = baseFreq;
-    float fixedBaseFreq =
-        261.6255f * std::pow(2.0f, (pitchWheelBend + lfoPitchMod12 +
-                                    (masterFineCents / 100.0f)) /
-                                       12.0f);
+    float fixedBaseFreq = fixedBaseFreqBase;
+    if (lfoPitchMod12 != 0.0f)
+      fixedBaseFreq *= std::pow(2.0f, lfoPitchMod12 / 12.0f);
     float freq2 =
         kbdTrack2
             ? (baseFreq * std::pow(2.0f, (pitchSemi + pitchFine + osc2PitchMod +
@@ -1264,10 +1294,13 @@ void Synth1Voice::renderNextBlock(juce::AudioBuffer<float> &outputBuffer,
     float rawCutoffVal =
         (filterCutoff != nullptr) ? filterCutoff->load() : 81.0f;
     float rawTrackVal = (filterTrack != nullptr) ? filterTrack->load() : 64.0f;
-    float currentPitchSemiFromC3 =
-        12.0f * std::log2(std::max(10.0f, currentGlideFreq) / 130.81278f) +
-        pitchWheelBend;
-    int virtualNote = 48 + (int)std::round(currentPitchSemiFromC3);
+    int virtualNote =
+        virtualNoteStatic
+            ? virtualNoteStaticValue
+            : (48 + (int)std::round(
+                        12.0f * std::log2(std::max(10.0f, currentGlideFreq) /
+                                          130.81278f) +
+                        pitchWheelBend));
 
     float envScale = (fAmtVal != 0.0f) ? (effectiveFAmt / fAmtVal) : 1.0f;
     float cutoffHz = OpenSynthFilter::calculateCutoffHz(
@@ -1284,20 +1317,13 @@ void Synth1Voice::renderNextBlock(juce::AudioBuffer<float> &outputBuffer,
     float ampEnvVal = ampAdsr.getNextSample();
 
     // --- MUSICAL GAIN TAPER & ARPEGGIATOR BALANCING ---
-    float rawAmpGain = (ampGain != nullptr) ? ampGain->load() : 107.0f;
-    float gainVal = 0.0f;
-    if (rawAmpGain > 0.001f) {
-      float normGain = rawAmpGain / 127.0f;
-      gainVal = std::pow(normGain, 1.35f) * 1.85f;
-    }
+    // (level, gainVal and arpGainBoost are hoisted per-block into baseGain)
 
     float voicePan = juce::jlimit(0.0f, 1.0f, 0.5f + lfoPanMod);
     float pL = std::cos(voicePan * juce::MathConstants<float>::halfPi);
     float pR = std::sin(voicePan * juce::MathConstants<float>::halfPi);
 
-    bool isArpActive = (arpOn != nullptr && arpOn->load() > 0.5f);
-    float arpGainBoost = isArpActive ? 1.35f : 1.0f; // Compensates for single-voice vs polyphonic chords
-    float commonGain = level * ampEnvVal * lfoAmpMod * gainVal * 0.45f * arpGainBoost;
+    float commonGain = baseGain * ampEnvVal * lfoAmpMod;
     float finalSampleL = filteredL * commonGain * pL;
     float finalSampleR = filteredR * commonGain * pR;
 

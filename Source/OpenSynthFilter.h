@@ -3,6 +3,30 @@
 #include <cmath>
 #include <juce_audio_basics/juce_audio_basics.h>
 
+// Fast sine approximation (max abs error ~1.5e-4 over [-2pi, 2pi]) used for
+// oscillator waveforms and filter-coefficient pre-warping where the libm
+// implementation was a measurable per-voice/per-sample CPU cost.
+static inline float fastSin(float x) {
+  const float pi = juce::MathConstants<float>::pi;
+  const float twoPi = juce::MathConstants<float>::twoPi;
+  const float halfPi = juce::MathConstants<float>::halfPi;
+
+  if (x > pi)
+    x -= twoPi;
+  else if (x < -pi)
+    x += twoPi;
+
+  if (x > halfPi)
+    x = pi - x;
+  else if (x < -halfPi)
+    x = -pi - x;
+
+  const float x2 = x * x;
+  return x * (1.0f +
+              x2 * (-0.16666667f +
+                    x2 * (0.008333333f - x2 * 0.0001984127f)));
+}
+
 /**
  * OpenSynth1 Tribute Filter Engine
  *
@@ -26,17 +50,23 @@ public:
     svfS2 = 0.0f;
 
     for (int i = 0; i < 4; ++i) {
-      lp24S[i] = 0.0;
-      lpdlV[i] = 0.0;
+      lp24S[i] = 0.0f;
+      lpdlV[i] = 0.0f;
     }
 
     for (int i = 0; i < 3; ++i) {
-      lp24SPrev[i] = 0.0;
+      lp24SPrev[i] = 0.0f;
     }
 
-    lp24InPrev = 0.0;
-    lpdlVHp = 0.0;
+    lp24InPrev = 0.0f;
+    lpdlVHp = 0.0f;
     limiterEnv = 0.0f;
+
+    // Invalidate cached (control-rate) filter coefficients so the first
+    // sample after a reset recomputes them against the new cutoff/resonance.
+    coeffCounter = 0;
+    cachedCutoff = -1.0f;
+    cachedFRes = -1.0f;
   }
 
   /**
@@ -75,33 +105,49 @@ public:
 
   float processSample(float inSample, float cutoffHz, float fRes, int fType,
                       float sampleRate) {
-    double filtered = 0.0;
+    float filtered = 0.0f;
 
     switch (fType) {
     case 0: // LP12
     case 2: // HP12
     case 3: // BP12
-      filtered = (double)processSVF12(inSample, cutoffHz, fRes, fType,
-                                      sampleRate);
+      filtered = processSVF12(inSample, cutoffHz, fRes, fType, sampleRate);
       break;
     case 1: // LP24
-      filtered = processLP24((double)inSample, (double)cutoffHz, (double)fRes,
-                             (double)sampleRate);
+      filtered = processLP24(inSample, cutoffHz, fRes, sampleRate);
       break;
     case 4: // LPDL
-      filtered = (double)processLPDL(inSample, cutoffHz, fRes, sampleRate);
+      filtered = processLPDL(inSample, cutoffHz, fRes, sampleRate);
       break;
     }
 
     // Peak Limiter Feed-forward
-    float outF = (float)filtered;
-    float excess = std::max(0.0f, std::abs(outF) - 1.1f);
+    float excess = std::max(0.0f, std::abs(filtered) - 1.1f);
     limiterEnv = limiterEnv * 0.995f + excess * 0.005f;
     float limiterGain = 1.1f / (1.1f + limiterEnv);
-    return outF * limiterGain;
+    return filtered * limiterGain;
   }
 
 private:
+  // Control-rate coefficient update: transcendental filter coefficients are
+  // recomputed only every kCoeffUpdatePeriod samples (or earlier when the
+  // cutoff/resonance moved beyond a small tolerance) instead of every sample,
+  // removing an expensive sin/exp/tan/log per voice per sample.
+  static constexpr int kCoeffUpdatePeriod = 16;
+
+  bool coeffsStale(float cutoffHz, float fRes) {
+    --coeffCounter;
+    bool stale = (coeffCounter <= 0) ||
+                 (std::fabs(cutoffHz - cachedCutoff) > 8.0f) ||
+                 (std::fabs(fRes - cachedFRes) > 0.02f);
+    if (stale) {
+      coeffCounter = kCoeffUpdatePeriod;
+      cachedCutoff = cutoffHz;
+      cachedFRes = fRes;
+    }
+    return stale;
+  }
+
   // =========================================================================
   // Mode 0, 2, 3: 12dB Chamberlin SVF
   // =========================================================================
@@ -109,9 +155,15 @@ private:
                      float sampleRate) {
     cutoffHz = std::max(15.0f, cutoffHz);
 
-    float F = 2.0f * std::sin(juce::MathConstants<float>::pi * cutoffHz /
-                             (2.0f * sampleRate));
-    F = juce::jlimit(0.0001f, 1.414f, F);
+    float F;
+    if (coeffsStale(cutoffHz, fRes)) {
+      F = 2.0f * fastSin(juce::MathConstants<float>::pi * cutoffHz /
+                         (2.0f * sampleRate));
+      F = juce::jlimit(0.0001f, 1.414f, F);
+      svfF = F;
+    } else {
+      F = svfF;
+    }
 
     float fMul = 1.0f - 0.35f * fRes;
     float R = fRes - 1.0f;
@@ -149,70 +201,74 @@ private:
   // =========================================================================
   // Mode 1: LP24 4-pole cascaded
   // =========================================================================
-  double processLP24(double inSample, double cutoffHz, double fRes,
-                     double sampleRate) {
-    cutoffHz = std::max(15.0, cutoffHz); 
-    double w = (2.0 * cutoffHz) / sampleRate;
-    w = juce::jlimit(0.0001, 0.95, w);
+  float processLP24(float inSample, float cutoffHz, float fRes,
+                    float sampleRate) {
+    cutoffHz = std::max(15.0f, cutoffHz);
 
-    // Filter tuning constants
-    const double C_3_6 = 3.6000000000; 
-    const double C_1_6 = 1.6000000000; 
-    const double C_4_3 = 4.3000000000; 
-    const double C_LN4 = 1.3862490000; 
+    float c1, ca, resScale;
+    if (coeffsStale(cutoffHz, fRes)) {
+      float w = (2.0f * cutoffHz) / sampleRate;
+      w = juce::jlimit(0.0001f, 0.95f, w);
 
-    double c1 = C_3_6 * w - C_1_6 * w * w - 1.0;
-    double ca = (c1 + 1.0) * 0.5;
+      // Filter tuning constants
+      const float C_3_6 = 3.6f;
+      const float C_1_6 = 1.6f;
+      const float C_4_3 = 4.3f;
+      const float C_LN4 = 1.386249f;
 
-    double wRes = (C_4_3 * w - 2.5 * w * w) * 0.5;
-    double expVal = (1.0 - wRes) * C_LN4;
-    double resScale = fRes * std::exp(juce::jlimit(-10.0, 10.0, expVal));
+      c1 = C_3_6 * w - C_1_6 * w * w - 1.0f;
+      ca = (c1 + 1.0f) * 0.5f;
+
+      float wRes = (C_4_3 * w - 2.5f * w * w) * 0.5f;
+      float expVal = (1.0f - wRes) * C_LN4;
+      resScale = fRes * std::exp(juce::jlimit(-10.0f, 10.0f, expVal));
+
+      lp24C1 = c1;
+      lp24Ca = ca;
+      lp24ResScale = resScale;
+    } else {
+      c1 = lp24C1;
+      ca = lp24Ca;
+      resScale = lp24ResScale;
+    }
 
     // Non-linear diode saturation in the resonance feedback path
-    double satFb = diodePade(lp24S[3]);
-    double x = inSample - resScale * satFb;
+    float satFb = diodePade(lp24S[3]);
+    float x = inSample - resScale * satFb;
 
-    double s0 = (x + lp24InPrev) * ca - c1 * lp24S[0];
+    float s0 = (x + lp24InPrev) * ca - c1 * lp24S[0];
     lp24InPrev = x;
     lp24S[0] = s0;
 
-    double s1 = (s0 + lp24SPrev[0]) * ca - c1 * lp24S[1];
+    float s1 = (s0 + lp24SPrev[0]) * ca - c1 * lp24S[1];
     lp24SPrev[0] = s0;
     lp24S[1] = s1;
 
-    double s2 = (s1 + lp24SPrev[1]) * ca - c1 * lp24S[2];
+    float s2 = (s1 + lp24SPrev[1]) * ca - c1 * lp24S[2];
     lp24SPrev[1] = s1;
     lp24S[2] = s2;
 
-    double s3 = (s2 + lp24SPrev[2]) * ca - c1 * lp24S[3];
+    float s3 = (s2 + lp24SPrev[2]) * ca - c1 * lp24S[3];
     lp24SPrev[2] = s2;
     lp24S[3] = s3;
 
-    if (fRes > 0.9 || !std::isfinite(lp24S[3])) {
+    if (fRes > 0.9f || !std::isfinite(lp24S[3])) {
       for (int i = 0; i < 4; ++i) {
         if (!std::isfinite(lp24S[i]))
-          lp24S[i] = 0.0;
-        lp24S[i] = juce::jlimit(-20.0, 20.0, lp24S[i]);
+          lp24S[i] = 0.0f;
+        lp24S[i] = juce::jlimit(-20.0f, 20.0f, lp24S[i]);
       }
     }
 
     // Passband gain compensation: 4-pole cascaded filters naturally drop in volume
     // as resonance increases. Compensate so resonant presets retain punch and body.
-    double resComp = 1.0 + 0.5 * fRes;
+    float resComp = 1.0f + 0.5f * fRes;
     return lp24S[3] * resComp;
   }
 
   // =========================================================================
   // Mode 4: Diode Ladder VA Model
   // =========================================================================
-  static inline double diodePade(double u) {
-    if (u < -3.0)
-      return -9.0 / 7.0;
-    if (u > 3.0)
-      return 9.0 / 7.0;
-    return (u * (u * u + 27.0)) / (7.0 * (u * u + 3.0));
-  }
-
   static inline float diodePade(float u) {
     if (u < -3.0f)
       return -9.0f / 7.0f;
@@ -224,60 +280,87 @@ private:
   float processLPDL(float inSample, float cutoffHz, float fRes,
                     float sampleRate) {
     int os = (sampleRate <= 48000.0f) ? 2 : 1;
-    double fsEff = (double)sampleRate * (double)os;
+    float fsEff = sampleRate * (float)os;
 
-    double fc = std::min((double)cutoffHz * 1.5, (double)sampleRate * 0.45);
-    fc = std::max(15.0, fc);
+    float G, gHalf, d1, e1, d2, e2, d3, hpCoeff, hpDenom, kRes, makeupGain;
+    if (coeffsStale(cutoffHz, fRes)) {
+      float fc = std::min(cutoffHz * 1.5f, sampleRate * 0.45f);
+      fc = std::max(15.0f, fc);
 
-    double g = std::tan(juce::MathConstants<double>::pi * fc / fsEff);
-    g = juce::jlimit(0.0001, 10.0, g);
+      float g = std::tan(juce::MathConstants<float>::pi * fc / fsEff);
+      g = juce::jlimit(0.0001f, 10.0f, g);
 
-    double kRes = (double)fRes * 15.0;
-    double makeupGain = ((double)os * 0.65) * (1.0 + 3.0 * (double)fRes);
+      kRes = fRes * 15.0f;
+      makeupGain = ((float)os * 0.65f) * (1.0f + 3.0f * fRes);
 
-    double fHp = 30.0;
-    if (cutoffHz >= 300.0f) {
-      fHp = 120.0;
-    } else if (cutoffHz > 100.0f) {
-      double t = (std::log((double)cutoffHz) - std::log(100.0)) /
-                 (std::log(300.0) - std::log(100.0));
-      fHp = std::exp(std::log(30.0) + t * (std::log(120.0) - std::log(30.0)));
+      float fHp = 30.0f;
+      if (cutoffHz >= 300.0f) {
+        fHp = 120.0f;
+      } else if (cutoffHz > 100.0f) {
+        float t = (std::log(cutoffHz) - std::log(100.0f)) /
+                  (std::log(300.0f) - std::log(100.0f));
+        fHp = std::exp(std::log(30.0f) + t * (std::log(120.0f) - std::log(30.0f)));
+      }
+      float gHp = std::tan(juce::MathConstants<float>::pi * fHp / fsEff);
+      hpCoeff = 2.0f * gHp / (1.0f + gHp);
+      hpDenom = 1.0f / (1.0f + gHp);
+
+      G = g / (1.0f + g);
+      gHalf = G * 0.5f;
+
+      d1 = 1.0f / (1.0f - gHalf * gHalf);
+      e1 = d1 * gHalf;
+      d2 = 1.0f / (1.0f - e1 * gHalf);
+      e2 = d2 * gHalf;
+      d3 = 1.0f / (1.0f - e2 * gHalf);
+
+      lpdlG = G;
+      lpdlGhalf = gHalf;
+      lpdlD1 = d1;
+      lpdlE1 = e1;
+      lpdlD2 = d2;
+      lpdlE2 = e2;
+      lpdlD3 = d3;
+      lpdlHpCoeff = hpCoeff;
+      lpdlHpDenom = hpDenom;
+      lpdlKRes = kRes;
+      lpdlMakeupGain = makeupGain;
+    } else {
+      G = lpdlG;
+      gHalf = lpdlGhalf;
+      d1 = lpdlD1;
+      e1 = lpdlE1;
+      d2 = lpdlD2;
+      e2 = lpdlE2;
+      d3 = lpdlD3;
+      hpCoeff = lpdlHpCoeff;
+      hpDenom = lpdlHpDenom;
+      kRes = lpdlKRes;
+      makeupGain = lpdlMakeupGain;
     }
-    double gHp = std::tan(juce::MathConstants<double>::pi * fHp / fsEff);
-    double hpCoeff = 2.0 * gHp / (1.0 + gHp);
-    double hpDenom = 1.0 / (1.0 + gHp);
 
-    double G = g / (1.0 + g);
-    double gHalf = G * 0.5;
-
-    double d1 = 1.0 / (1.0 - gHalf * gHalf);
-    double e1 = d1 * gHalf;
-    double d2 = 1.0 / (1.0 - e1 * gHalf);
-    double e2 = d2 * gHalf;
-    double d3 = 1.0 / (1.0 - e2 * gHalf);
-
-    double outSample = 0.0;
+    float outSample = 0.0f;
 
     for (int step = 0; step < os; ++step) {
-      double xIn = (step == 0) ? (double)inSample : 0.0;
+      float xIn = (step == 0) ? inSample : 0.0f;
 
-      double fbRaw = lpdlV[3] * kRes;
-      double hpOut = fbRaw - lpdlVHp;
+      float fbRaw = lpdlV[3] * kRes;
+      float hpOut = fbRaw - lpdlVHp;
       lpdlVHp += hpCoeff * hpOut;
-      double fb = hpOut * hpDenom;
+      float fb = hpOut * hpDenom;
 
-      double p1 = lpdlV[0] + gHalf * lpdlV[1];
-      double p2 = (lpdlV[1] + gHalf * lpdlV[2]) * d1 + e1 * p1;
-      double p3 = (lpdlV[2] + gHalf * lpdlV[3]) * d2 + e2 * p2;
-      double p4 = lpdlV[3] * d3 + (d3 * gHalf) * p3;
+      float p1 = lpdlV[0] + gHalf * lpdlV[1];
+      float p2 = (lpdlV[1] + gHalf * lpdlV[2]) * d1 + e1 * p1;
+      float p3 = (lpdlV[2] + gHalf * lpdlV[3]) * d2 + e2 * p2;
+      float p4 = lpdlV[3] * d3 + (d3 * gHalf) * p3;
 
-      double uIn = (xIn - fb - G * p4);
-      double satOut = diodePade(uIn);
+      float uIn = (xIn - fb - G * p4);
+      float satOut = diodePade(uIn);
 
-      double du0 = (satOut - lpdlV[0]);
-      double du1 = (lpdlV[0] - lpdlV[1]);
-      double du2 = (lpdlV[1] - lpdlV[2]);
-      double du3 = (lpdlV[2] - lpdlV[3]);
+      float du0 = (satOut - lpdlV[0]);
+      float du1 = (lpdlV[0] - lpdlV[1]);
+      float du2 = (lpdlV[1] - lpdlV[2]);
+      float du3 = (lpdlV[2] - lpdlV[3]);
 
       lpdlV[0] += G * (du0 - gHalf * du1);
       lpdlV[1] += G * (du1 - gHalf * du2);
@@ -286,17 +369,17 @@ private:
 
       for (int i = 0; i < 4; ++i) {
         if (!std::isfinite(lpdlV[i]))
-          lpdlV[i] = 0.0;
-        lpdlV[i] = juce::jlimit(-15.0, 15.0, lpdlV[i]);
+          lpdlV[i] = 0.0f;
+        lpdlV[i] = juce::jlimit(-15.0f, 15.0f, lpdlV[i]);
       }
       if (!std::isfinite(lpdlVHp))
-        lpdlVHp = 0.0;
-      lpdlVHp = juce::jlimit(-15.0, 15.0, lpdlVHp);
+        lpdlVHp = 0.0f;
+      lpdlVHp = juce::jlimit(-15.0f, 15.0f, lpdlVHp);
 
       outSample = lpdlV[3];
     }
 
-    return (float)(outSample * makeupGain);
+    return outSample * makeupGain;
   }
 
   // =========================================================================
@@ -318,12 +401,29 @@ private:
   float svfS1 = 0.0f;
   float svfS2 = 0.0f;
 
-  double lp24S[4] = {0.0};
-  double lp24InPrev = 0.0;
-  double lp24SPrev[3] = {0.0};
+  float lp24S[4] = {0.0f};
+  float lp24InPrev = 0.0f;
+  float lp24SPrev[3] = {0.0f};
 
-  double lpdlV[4] = {0.0};
-  double lpdlVHp = 0.0;
+  float lpdlV[4] = {0.0f};
+  float lpdlVHp = 0.0f;
 
   float limiterEnv = 0.0f;
+
+  // Cached control-rate filter coefficients (see coeffsStale()).
+  float svfF = 0.0f;
+  float lp24C1 = 0.0f;
+  float lp24Ca = 0.0f;
+  float lp24ResScale = 0.0f;
+
+  float lpdlG = 0.0f;
+  float lpdlGhalf = 0.0f;
+  float lpdlD1 = 0.0f, lpdlE1 = 0.0f, lpdlD2 = 0.0f, lpdlE2 = 0.0f,
+        lpdlD3 = 0.0f;
+  float lpdlHpCoeff = 0.0f, lpdlHpDenom = 0.0f;
+  float lpdlKRes = 0.0f, lpdlMakeupGain = 0.0f;
+
+  float cachedCutoff = -1.0f;
+  float cachedFRes = -1.0f;
+  int coeffCounter = 0;
 };
