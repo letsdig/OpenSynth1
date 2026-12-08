@@ -22,8 +22,8 @@ public:
   }
 
   void reset() {
-    svfS1 = 0.0;
-    svfS2 = 0.0;
+    svfS1 = 0.0f;
+    svfS2 = 0.0f;
 
     for (int i = 0; i < 4; ++i) {
       lp24S[i] = 0.0;
@@ -81,8 +81,8 @@ public:
     case 0: // LP12
     case 2: // HP12
     case 3: // BP12
-      filtered = processSVF12((double)inSample, (double)cutoffHz, (double)fRes,
-                              fType, (double)sampleRate);
+      filtered = (double)processSVF12(inSample, cutoffHz, fRes, fType,
+                                      sampleRate);
       break;
     case 1: // LP24
       filtered = processLP24((double)inSample, (double)cutoffHz, (double)fRes,
@@ -105,38 +105,38 @@ private:
   // =========================================================================
   // Mode 0, 2, 3: 12dB Chamberlin SVF
   // =========================================================================
-  double processSVF12(double inSample, double cutoffHz, double fRes, int fType,
-                      double sampleRate) {
-    cutoffHz = std::max(15.0, cutoffHz); 
+  float processSVF12(float inSample, float cutoffHz, float fRes, int fType,
+                     float sampleRate) {
+    cutoffHz = std::max(15.0f, cutoffHz);
 
-    double F = 2.0 * std::sin(juce::MathConstants<double>::pi * cutoffHz /
-                              (2.0 * sampleRate));
-    F = juce::jlimit(0.0001, 1.414, F);
+    float F = 2.0f * std::sin(juce::MathConstants<float>::pi * cutoffHz /
+                             (2.0f * sampleRate));
+    F = juce::jlimit(0.0001f, 1.414f, F);
 
-    double fMul = 1.0 - 0.35 * fRes;
-    double R = fRes - 1.0;
+    float fMul = 1.0f - 0.35f * fRes;
+    float R = fRes - 1.0f;
 
-    double xIn = inSample * fMul;
+    float xIn = inSample * fMul;
 
     // Sub-step 1
-    double satS2 = diodePade(svfS2);
+    float satS2 = diodePade(svfS2);
     svfS1 += F * svfS2;
-    double hp1 = xIn - svfS1 + R * satS2;
-    double bp1 = svfS2 + F * hp1;
+    float hp1 = xIn - svfS1 + R * satS2;
+    float bp1 = svfS2 + F * hp1;
 
     // Sub-step 2
-    double satBp1 = diodePade(bp1);
+    float satBp1 = diodePade(bp1);
     svfS1 += F * bp1;
-    double hp2 = xIn - svfS1 + R * satBp1;
+    float hp2 = xIn - svfS1 + R * satBp1;
     svfS2 = bp1 + F * hp2;
 
-    if (fRes > 0.9 || !std::isfinite(svfS1) || !std::isfinite(svfS2)) {
+    if (fRes > 0.9f || !std::isfinite(svfS1) || !std::isfinite(svfS2)) {
       if (!std::isfinite(svfS1))
-        svfS1 = 0.0;
+        svfS1 = 0.0f;
       if (!std::isfinite(svfS2))
-        svfS2 = 0.0;
-      svfS1 = juce::jlimit(-20.0, 20.0, svfS1);
-      svfS2 = juce::jlimit(-20.0, 20.0, svfS2);
+        svfS2 = 0.0f;
+      svfS1 = juce::jlimit(-20.0f, 20.0f, svfS1);
+      svfS2 = juce::jlimit(-20.0f, 20.0f, svfS2);
     }
 
     if (fType == 2)
@@ -211,6 +211,14 @@ private:
     if (u > 3.0)
       return 9.0 / 7.0;
     return (u * (u * u + 27.0)) / (7.0 * (u * u + 3.0));
+  }
+
+  static inline float diodePade(float u) {
+    if (u < -3.0f)
+      return -9.0f / 7.0f;
+    if (u > 3.0f)
+      return 9.0f / 7.0f;
+    return (u * (u * u + 27.0f)) / (7.0f * (u * u + 3.0f));
   }
 
   float processLPDL(float inSample, float cutoffHz, float fRes,
@@ -307,8 +315,8 @@ private:
     tableInitialized = true;
   }
 
-  double svfS1 = 0.0;
-  double svfS2 = 0.0;
+  float svfS1 = 0.0f;
+  float svfS2 = 0.0f;
 
   double lp24S[4] = {0.0};
   double lp24InPrev = 0.0;
