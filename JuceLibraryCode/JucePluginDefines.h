@@ -47,10 +47,10 @@
  #define JucePlugin_Desc                   "OpenSynth1 Tribute Synthesizer"
 #endif
 #ifndef  JucePlugin_Manufacturer
- #define JucePlugin_Manufacturer           "yourcompany"
+ #define JucePlugin_Manufacturer           "letsdig"
 #endif
 #ifndef  JucePlugin_ManufacturerWebsite
- #define JucePlugin_ManufacturerWebsite    "www.yourcompany.com"
+ #define JucePlugin_ManufacturerWebsite    "www.letsdig.com"
 #endif
 #ifndef  JucePlugin_ManufacturerEmail
  #define JucePlugin_ManufacturerEmail      ""
@@ -116,7 +116,7 @@
  #define JucePlugin_CFBundleIdentifier     org.opensynth1.OpenSynth1
 #endif
 #ifndef  JucePlugin_AAXIdentifier
- #define JucePlugin_AAXIdentifier          com.yourcompany.OpenSynth1
+ #define JucePlugin_AAXIdentifier          com.letsdig.OpenSynth1
 #endif
 #ifndef  JucePlugin_AAXManufacturerCode
  #define JucePlugin_AAXManufacturerCode    JucePlugin_ManufacturerCode
@@ -140,7 +140,7 @@
  #define JucePlugin_IAASubType             JucePlugin_PluginCode
 #endif
 #ifndef  JucePlugin_IAAName
- #define JucePlugin_IAAName                "yourcompany: OpenSynth1"
+ #define JucePlugin_IAAName                "letsdig: OpenSynth1"
 #endif
 #ifndef  JucePlugin_VSTNumMidiInputs
  #define JucePlugin_VSTNumMidiInputs       16
@@ -155,10 +155,10 @@
  #define JucePlugin_ARATransformationFlags  0
 #endif
 #ifndef  JucePlugin_ARAFactoryID
- #define JucePlugin_ARAFactoryID           "com.yourcompany.OpenSynth1.factory"
+ #define JucePlugin_ARAFactoryID           "com.letsdig.OpenSynth1.factory"
 #endif
 #ifndef  JucePlugin_ARADocumentArchiveID
- #define JucePlugin_ARADocumentArchiveID   "com.yourcompany.OpenSynth1.aradocumentarchive.1.2.4"
+ #define JucePlugin_ARADocumentArchiveID   "com.letsdig.OpenSynth1.aradocumentarchive.1.2.4"
 #endif
 #ifndef  JucePlugin_ARACompatibleArchiveIDs
  #define JucePlugin_ARACompatibleArchiveIDs  ""
