@@ -45,7 +45,7 @@ namespace ProjectInfo
 {
     const char* const  projectName    = "OpenSynth1";
     const char* const  companyName    = "";
-    const char* const  versionString  = "1.2.0";
-    const int          versionNumber  = 0x10200;
+    const char* const  versionString  = "1.2.2";
+    const int          versionNumber  = 0x10202;
 }
 #endif
