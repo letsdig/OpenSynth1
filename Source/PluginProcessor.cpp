@@ -761,7 +761,11 @@ void Synth1Voice::updateEnvelopes() {
     if (p <= 0.0f)
       return 0.0f;
     float norm = juce::jlimit(0.0f, 127.0f, p) / 127.0f;
-    return std::pow(norm, 1.5f);
+    // Linear sustain level (closer to the original Synth1 / Nord Lead 2
+    // response). The previous pow(norm, 1.5) crushed low sustain values and
+    // made a large number of imported pad/pad-like presets effectively
+    // inaudible.
+    return norm;
   };
 
   if (ampAttack && ampDecay && ampSustain && ampRelease) {
@@ -2433,6 +2437,12 @@ void OpenSynth1AudioProcessor::loadSy1Preset(const juce::File &presetFile) {
   if (!presetFile.existsAsFile())
     return;
 
+  // Minimum value for Filter Freq (param 19). The cutoff table floor is 15 Hz,
+  // which is inaudible for most notes; presets in the wild (especially from
+  // random patch generators) sometimes ship with the filter fully closed.
+  // ~22 maps to roughly 50 Hz, guaranteeing a low but clearly audible body.
+  constexpr int kMinAudibleFilterFreq = 22;
+
   resetVoicesPending.store(true);
 
   juce::StringArray lines;
@@ -2471,6 +2481,10 @@ void OpenSynth1AudioProcessor::loadSy1Preset(const juce::File &presetFile) {
             val = 128;
         } else if (idStr == "14") {
           val = juce::jlimit(0, 4, val);
+        } else if (idStr == "19") {
+          // Filter Freq: force a minimum so imported presets never sit at a
+          // fully-closed cutoff (the 15 Hz floor is effectively silent).
+          val = juce::jlimit(kMinAudibleFilterFreq, 127, val);
         } else if (idStr == "41" || idStr == "46") {
           val = juce::jlimit(0, 6, val - 1);
         } else if (idStr == "31") {
